@@ -1,10 +1,3 @@
-/*
- * PROJECT SMART ROOM - ESP32 S3 (REALTIME PIR DETECTION - FIXED)
- * Fitur: Auto Time, PIR Realtime dengan Continuous Detection, AC Mitsubishi, DHT
- * Update: PIR tetap menganggap ada orang selama timeout belum tercapai
- */
-
-// ================= PENGATURAN USER =================
 #define BLYNK_TEMPLATE_ID   "TMPL6b17oCT4p"
 #define BLYNK_TEMPLATE_NAME "TES DAMAGE"
 #define BLYNK_AUTH_TOKEN    "KHcayO1KeDVoc5sImSpjrxqMKr9I9uEc"
