@@ -1,3 +1,4 @@
+// ================= PENGATURAN USER =================
 #define BLYNK_TEMPLATE_ID   "TMPL6b17oCT4p"
 #define BLYNK_TEMPLATE_NAME "TES DAMAGE"
 #define BLYNK_AUTH_TOKEN    "KHcayO1KeDVoc5sImSpjrxqMKr9I9uEc"
@@ -18,10 +19,12 @@ char pass[] = "M@il0619";
 #include <WiFiUdp.h>
 
 // ================= DEFINISI PIN =================
-#define PIN_DHT     4   // Sensor Suhu
-#define PIN_PIR     5   // Sensor Gerak
-#define PIN_IR_TX   6   // IR Transmitter
-#define PIN_RELAY   10  // Relay Lampu
+// CATATAN: Pastikan Pin GPIO 6 aman di board S3 kamu. 
+// Jika Crash saat kirim IR, pindah ke GPIO 17 atau 18.
+#define PIN_DHT     4
+#define PIN_PIR     5
+#define PIN_IR_TX   6 
+#define PIN_RELAY   10
 
 #define DHTTYPE DHT11
 
@@ -29,316 +32,215 @@ char pass[] = "M@il0619";
 DHT dht(PIN_DHT, DHTTYPE);
 IRMitsubishiHeavy88Ac ac(PIN_IR_TX); 
 WiFiUDP ntpUDP;
-NTPClient timeClient(ntpUDP, "pool.ntp.org", 25200); 
+NTPClient timeClient(ntpUDP, "pool.ntp.org", 25200);
 
 BlynkTimer timer;
 
-// Variabel Status
-bool modeAuto = false;       
-bool acState = false;        
-bool lampState = false;      
+// ================= VARIABEL GLOBAL =================
+bool modeAuto = true;
+bool acState = false;
+bool lampState = false;
+
+// Variabel Logic PIR
 volatile unsigned long lastMotionTime = 0;
-volatile bool motionDetected = false;
-const int TIMEOUT_PIR = 30000; // 30 detik tanpa gerakan = ruangan kosong
+volatile bool motionTriggered = false; // Flag dari Interrupt
+const int TIMEOUT_PIR = 30000;         // 30 Detik timeout
 
-bool adaOrang = false; // Status keberadaan orang (persistent)
+bool adaOrang = false;
 
-// ================= ISR (INTERRUPT SERVICE ROUTINE) =================
+// ================= HELPER FUNCTIONS =================
+String getTimestamp() {
+  timeClient.update();
+  unsigned long epochTime = timeClient.getEpochTime();
+  char timeStr[9];
+  sprintf(timeStr, "%02d:%02d:%02d", (epochTime % 86400L) / 3600, (epochTime % 3600) / 60, epochTime % 60);
+  return String(timeStr);
+}
+
+void logEvent(String category, String message) {
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.print("[" + getTimestamp() + "] ");
+  }
+  Serial.print("[" + category + "] ");
+  Serial.println(message);
+}
+
+// ================= ISR (INTERRUPT) =================
+// Fungsi ini dipanggil otomatis saat PIN PIR berubah sinyal
 void IRAM_ATTR pirISR() {
-  motionDetected = true;
-  lastMotionTime = millis();
+  motionTriggered = true;
+  lastMotionTime = millis(); // Langsung reset timer di level hardware
 }
 
 // ================= SETUP =================
 void setup() {
   Serial.begin(115200);
-  delay(1000); 
+  delay(1000);
+
+  Serial.println("\n--- SMART ROOM SYSTEM REBOOT ---");
 
   // 1. Init Pin
   pinMode(PIN_RELAY, OUTPUT);
-  pinMode(PIN_PIR, INPUT);
-  digitalWrite(PIN_RELAY, HIGH); 
+  pinMode(PIN_PIR, INPUT_PULLDOWN); // Pakai Pulldown agar tidak floating
+  digitalWrite(PIN_RELAY, HIGH); // Default OFF (Relay Active LOW biasanya)
 
-  // 2. Attach Interrupt untuk PIR (REALTIME DETECTION)
+  // 2. Attach Interrupt - RISING (Saat mendeteksi gerakan awal)
+  // Kita gunakan RISING agar setiap ada sinyal naik, timer reset.
   attachInterrupt(digitalPinToInterrupt(PIN_PIR), pirISR, RISING);
-  Serial.println("[PIR] Interrupt Terpasang - Mode Realtime Aktif!");
+  logEvent("INIT", "PIR Sensor Ready (RISING Edge Mode)");
 
-  // 3. Init Komponen
+  // 3. Init Komponen Lain
   dht.begin();
   ac.begin();
-
-  // 4. KONEKSI WIFI MANUAL (Anti Crash)
-  Serial.println("\n--- MEMULAI SISTEM SMART ROOM ---");
-  Serial.print("Menghubungkan ke WiFi: ");
-  Serial.println(ssid);
   
+  // 4. WiFi
   WiFi.begin(ssid, pass);
   int retry = 0;
-  while (WiFi.status() != WL_CONNECTED && retry < 30) {
-    delay(500);
-    Serial.print(".");
-    retry++;
+  while (WiFi.status() != WL_CONNECTED && retry < 20) {
+    delay(500); Serial.print("."); retry++;
   }
+  Serial.println();
   
   if (WiFi.status() == WL_CONNECTED) {
-    Serial.println("\n[WiFi] Terhubung!");
-    Serial.print("[WiFi] IP: "); Serial.println(WiFi.localIP());
-    
-    Blynk.config(BLYNK_AUTH_TOKEN); 
-    Blynk.connect(); 
-    timeClient.begin(); 
+    Blynk.config(BLYNK_AUTH_TOKEN);
+    Blynk.connect();
+    timeClient.begin();
+    logEvent("NET", "Online Mode IP: " + WiFi.localIP().toString());
   } else {
-    Serial.println("\n[WiFi] Gagal! Cek Password.");
+    logEvent("NET", "Offline Mode");
   }
 
   // 5. Timer
-  timer.setInterval(5000L, logicRoutine); // Cek kondisi ruangan setiap 5 detik
-  timer.setInterval(60000L, syncTime);
-  timer.setInterval(100L, checkPIRStatus); // Cek PIR setiap 100ms
-  
-  Serial.println("[SYSTEM] Siap! Menunggu siklus timer...");
+  timer.setInterval(10000L, loggingRoutine); // Log suhu tiap 10 detik
+  timer.setInterval(250L, logicRoutine);     // Cek logic PIR tiap 250ms
 }
 
 // ================= LOOP =================
 void loop() {
-  if (WiFi.status() == WL_CONNECTED) {
-    Blynk.run();
-  }
+  if (WiFi.status() == WL_CONNECTED) Blynk.run();
   timer.run();
-  timeClient.update();
 }
 
-void syncTime() {
-  Serial.println("[TIME] Sinkronisasi Waktu Internet...");
-}
-
-// ================= CEK PIR STATUS (REALTIME) =================
-void checkPIRStatus() {
-  static bool lastStatusAdaOrang = false;
-  
-  // Cek apakah masih dalam timeout (dianggap ada orang)
-  bool currentAdaOrang = (millis() - lastMotionTime <= TIMEOUT_PIR);
-  
-  // Update status global
-  adaOrang = currentAdaOrang;
-  
-  // Deteksi gerakan baru
-  if (motionDetected) {
-    Serial.println("\n>>> [PIR] GERAKAN TERDETEKSI! (REALTIME) <<<");
-    Serial.print("    Waktu: "); Serial.println(millis());
-    if (Blynk.connected()) Blynk.virtualWrite(V6, 1);
-    motionDetected = false; // Reset flag
-  }
-  
-  // Deteksi perubahan status keberadaan orang
-  if (currentAdaOrang != lastStatusAdaOrang) {
-    if (currentAdaOrang) {
-      Serial.println("\n>>> [STATUS] ADA ORANG DI RUANGAN <<<");
-      if (Blynk.connected()) Blynk.virtualWrite(V6, 1);
-      
-      // Langsung trigger otomasi
-      if (modeAuto) {
-        Serial.println("[AUTO] Trigger otomasi karena ada orang...");
-        executeAutoLogic();
-      }
-    } else {
-      Serial.println("\n>>> [STATUS] RUANGAN KOSONG (Timeout 30 detik) <<<");
-      if (Blynk.connected()) Blynk.virtualWrite(V6, 0);
-      
-      // Langsung trigger otomasi untuk mematikan
-      if (modeAuto) {
-        Serial.println("[AUTO] Trigger otomasi karena ruangan kosong...");
-        executeAutoLogic();
-      }
-    }
-    lastStatusAdaOrang = currentAdaOrang;
-  }
-}
-
-// ================= LOGIKA UTAMA =================
+// ================= LOGIC UTAMA (LOOPING) =================
 void logicRoutine() {
-  // --- 1. LOGGING DHT (SUHU) ---
-  float hum = dht.readHumidity();
-  float temp = dht.readTemperature();
-  
-  if (isnan(hum) || isnan(temp)) {
-    Serial.println("[DHT] ERROR: Gagal membaca sensor!");
-    return;
-  } else {
-    Serial.print("[DHT] Suhu: ");
-    Serial.print(temp);
-    Serial.print(" C | Lembab: ");
-    Serial.print(hum);
-    Serial.println(" %");
-  }
+  unsigned long currentMillis = millis();
+  bool isPirHigh = digitalRead(PIN_PIR) == HIGH;
 
-  // --- 2. STATUS RUANGAN ---
-  Serial.print("[ROOM] Status: ");
-  if (adaOrang) {
-    Serial.print("ADA ORANG (Last motion: ");
-    Serial.print((millis() - lastMotionTime) / 1000);
-    Serial.println(" detik yang lalu)");
-  } else {
-    Serial.println("KOSONG");
-  }
-
-  // Kirim ke Blynk
-  if (Blynk.connected()) {
-    Blynk.virtualWrite(V4, temp); 
-    Blynk.virtualWrite(V5, hum);  
-  }
-
-  // --- 3. JALANKAN OTOMASI ---
-  if (modeAuto) {
-    executeAutoLogic();
-  } else {
-    Serial.println("[AUTO] Mode Non-Aktif (Manual Control)");
-  }
-  
-  Serial.println("---------------------------------------");
-}
-
-// ================= EKSEKUSI LOGIKA OTOMATIS =================
-void executeAutoLogic() {
-  float temp = dht.readTemperature();
-  if (isnan(temp)) return;
-  
-  int jamSekarang = timeClient.getHours();
-  bool jamKerja = (jamSekarang >= 6 && jamSekarang < 18);
-  
-  Serial.print("[AUTO] Executing... Jam: "); 
-  Serial.print(jamSekarang);
-  Serial.print(" | Ada Orang: ");
-  Serial.println(adaOrang ? "YA" : "TIDAK");
-
-  if (jamKerja) {
-    if (adaOrang) {
-      // ADA ORANG - NYALAKAN SEMUA
-      Serial.println("[AUTO] Kondisi: Jam Kerja + Ada Orang");
-      controlLampu(true); 
-      
-      if (temp > 26.0) {
-        Serial.println("[AUTO] Suhu > 26°C, Nyalakan AC");
-        controlAC(true, 23);
-      } else if (temp < 20.0) {
-        Serial.println("[AUTO] Suhu < 20°C, Matikan AC");
-        controlAC(false, 0);
-      } else {
-        Serial.println("[AUTO] Suhu Normal (20-26°C), AC tetap ON jika sudah ON");
-        if (acState) {
-          // Pertahankan AC tetap ON
-          controlAC(true, 23);
-        }
-      }
-    } else {
-      // TIDAK ADA ORANG - MATIKAN SEMUA
-      Serial.println("[AUTO] Kondisi: Jam Kerja + Tidak Ada Orang");
-      controlLampu(false);
-      controlAC(false, 0);
-    }
-  } else {
-    // MALAM HARI
+  // 1. LOGIC DETEKSI GERAKAN (Double Check: Interrupt + Polling)
+  // Jika Interrupt terpanggil ATAU Pin sedang HIGH (orang masih joget)
+  if (motionTriggered || isPirHigh) {
+    lastMotionTime = currentMillis; // RESET TIMER KE 0
+    motionTriggered = false;        // Reset flag interrupt
+    
+    // Debugging visual agar tau sensor "melihat" kita
+    // Hanya print jika sebelumnya dianggap kosong agar serial tidak banjir
     if (!adaOrang) {
-      Serial.println("[AUTO] Kondisi: Malam + Tidak Ada Orang");
-      controlLampu(false);
-      controlAC(false, 0);
-    } else {
-      Serial.println("[AUTO] Kondisi: Malam + Ada Orang (Tidak ada aksi otomatis)");
+       logEvent("SENS", ">> Motion Detected! Timer Reset.");
     }
+  }
+
+  // 2. HITUNG STATUS OKUPANSI
+  // Apakah selisih waktu sekarang dan gerak terakhir masih dalam batas timeout?
+  bool statusSekarang = (currentMillis - lastMotionTime <= TIMEOUT_PIR);
+
+  // Jika Status Berubah (Ada -> Kosong ATAU Kosong -> Ada)
+  if (adaOrang != statusSekarang) {
+    adaOrang = statusSekarang; // Update variabel global
+
+    Serial.println("\n--------------------------------");
+    if (adaOrang) {
+      logEvent("ROOM", "STATUS: OCCUPIED (Orang Masuk/Gerak)");
+      if (Blynk.connected()) Blynk.virtualWrite(V6, 1); // LED Blynk ON
+      if (modeAuto) executeAuto(true);
+    } else {
+      logEvent("ROOM", "STATUS: EMPTY (Timeout " + String(TIMEOUT_PIR/1000) + "s)");
+      if (Blynk.connected()) Blynk.virtualWrite(V6, 0); // LED Blynk OFF
+      if (modeAuto) executeAuto(false);
+    }
+    Serial.println("--------------------------------\n");
   }
 }
 
-// ================= FUNGSI KONTROL =================
+// ================= EKSEKUSI PERANGKAT =================
+void executeAuto(bool active) {
+  if (active) {
+    controlLampu(true);
+    controlAC(true, 23);
+  } else {
+    controlLampu(false);
+    controlAC(false, 0);
+  }
+}
 
 void controlLampu(bool nyala) {
+  // Hanya eksekusi jika status berbeda (biar relay gak cetak-cetek)
   if (lampState != nyala) {
     lampState = nyala;
-    digitalWrite(PIN_RELAY, nyala ? LOW : HIGH); 
-    
-    if (Blynk.connected()) {
-      Blynk.virtualWrite(V0, nyala ? 1 : 0); 
-      Blynk.virtualWrite(V2, nyala ? 255 : 0); 
-    }
-    Serial.print("[LAMPU] Status Berubah -> "); Serial.println(nyala ? "ON" : "OFF");
-  } else {
-    Serial.print("[LAMPU] Status Tetap -> "); Serial.println(nyala ? "ON" : "OFF");
+    digitalWrite(PIN_RELAY, nyala ? LOW : HIGH); // Asumsi Relay Active LOW
+    logEvent("DEV", nyala ? "Lampu ON" : "Lampu OFF");
+    if (Blynk.connected()) Blynk.virtualWrite(V0, nyala ? 1 : 0);
   }
 }
 
 void controlAC(bool nyala, int suhu) {
-  bool kirimSinyal = false;
-  
-  if (nyala && !acState) { // Nyalakan
-    ac.on();
-    ac.setFan(kMitsubishiHeavy88FanAuto); 
-    ac.setMode(kMitsubishiHeavyCool);     
-    ac.setTemp(suhu);
-    kirimSinyal = true;
+  // Logic AC: Kirim IR hanya jika state berubah atau suhu target berubah
+  bool shouldSend = false;
+
+  if (nyala && !acState) { // Mau nyala, sebelumnya mati
+    ac.on(); ac.setFan(kMitsubishiHeavy88FanAuto);
+    ac.setMode(kMitsubishiHeavyCool); ac.setTemp(suhu);
+    shouldSend = true;
   } 
-  else if (!nyala && acState) { // Matikan
+  else if (!nyala && acState) { // Mau mati, sebelumnya nyala
     ac.off();
-    kirimSinyal = true;
+    shouldSend = true;
   }
-  else if (nyala && acState) { // Update Suhu (jika perlu)
-     if (ac.getTemp() != suhu) {
-        ac.setTemp(suhu);
-        kirimSinyal = true;
-     } else {
-        Serial.println("[AC] Status Tetap ON, tidak perlu kirim sinyal");
-     }
-  }
-  else {
-    Serial.println("[AC] Status Tetap OFF, tidak perlu kirim sinyal");
+  else if (nyala && acState && ac.getTemp() != suhu) { // Ganti suhu
+    ac.setTemp(suhu);
+    shouldSend = true;
   }
 
-  // --- LOGGING IR TRANSMITTER ---
-  if (kirimSinyal) {
-    Serial.println("\n>>> [IR TX] MENGIRIM SINYAL KE AC... <<<");
-    Serial.print("    Command: "); Serial.println(nyala ? "ON" : "OFF");
-    if(nyala) {
-      Serial.print("    Suhu   : "); Serial.println(suhu);
-      Serial.println("    Mode   : COOL");
-      Serial.println("    Fan    : AUTO");
-    }
-    ac.send(); 
-    Serial.println(">>> [IR TX] SELESAI KIRIM <<< \n");
-
+  if (shouldSend) {
+    ac.send();
     acState = nyala;
-    
+    logEvent("DEV", nyala ? "AC ON Temp: " + String(suhu) : "AC OFF");
+    if (Blynk.connected()) Blynk.virtualWrite(V1, nyala ? 1 : 0);
+  }
+}
+
+// ================= LOGGING SUHU =================
+void loggingRoutine() {
+  float h = dht.readHumidity();
+  float t = dht.readTemperature();
+
+  if (!isnan(h) && !isnan(t)) {
+    String logMsg = "Temp: " + String(t, 1) + "C | Hum: " + String(h, 0) + "%";
+    // Tampilkan sisa waktu sebelum mati lampu (Countdown)
+    if (adaOrang) {
+      long timeLeft = (TIMEOUT_PIR - (millis() - lastMotionTime)) / 1000;
+      logMsg += " | Timeout in: " + String(timeLeft) + "s";
+    } else {
+      logMsg += " | Room Empty";
+    }
+    logEvent("ENV", logMsg);
+
     if (Blynk.connected()) {
-      Blynk.virtualWrite(V1, nyala ? 1 : 0);   
-      Blynk.virtualWrite(V3, nyala ? 255 : 0); 
+      Blynk.virtualWrite(V4, t);
+      Blynk.virtualWrite(V5, h);
     }
   }
 }
 
-// ================= BLYNK WRITE =================
-
-BLYNK_WRITE(V0) { 
-  if (!modeAuto) { 
-    controlLampu(param.asInt() == 1);
-  } else {
-    Serial.println("[BLYNK] Mode Auto aktif, kontrol manual diabaikan");
-    if (Blynk.connected()) Blynk.virtualWrite(V0, lampState); 
-  }
+// ================= BLYNK CONTROL =================
+BLYNK_WRITE(V0) {
+  if (!modeAuto) controlLampu(param.asInt());
 }
-
-BLYNK_WRITE(V1) { 
-  if (!modeAuto) {
-    controlAC(param.asInt() == 1, 24); 
-  } else {
-    Serial.println("[BLYNK] Mode Auto aktif, kontrol manual diabaikan");
-    if (Blynk.connected()) Blynk.virtualWrite(V1, acState);
-  }
+BLYNK_WRITE(V1) {
+  if (!modeAuto) controlAC(param.asInt(), 23);
 }
-
-BLYNK_WRITE(V7) { 
-  modeAuto = param.asInt() == 1;
-  Serial.print("[BLYNK] Mode Auto Diubah: "); Serial.println(modeAuto ? "ON" : "OFF");
-  
-  // Langsung eksekusi otomasi saat mode diubah
-  if (modeAuto) {
-    Serial.println("[AUTO] Mode baru aktif, menjalankan logika...");
-    executeAutoLogic();
-  }
+BLYNK_WRITE(V7) {
+  modeAuto = param.asInt();
+  logEvent("MODE", modeAuto ? "AUTO MODE ACTIVE" : "MANUAL MODE ACTIVE");
+  // Saat pindah ke Auto, langsung cek kondisi
+  if (modeAuto) executeAuto(adaOrang);
 }
