@@ -1,0 +1,12 @@
+# Local secrets (do not commit)
+DrafProject/secrets.h
+secrets.h
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# IDE / build
+.vscode/
+*.log

@@ -1,10 +1,9 @@
 // ================= PENGATURAN USER =================
-#define BLYNK_TEMPLATE_ID   "TMPL6b17oCT4p"
-#define BLYNK_TEMPLATE_NAME "TES DAMAGE"
-#define BLYNK_AUTH_TOKEN    "KHcayO1KeDVoc5sImSpjrxqMKr9I9uEc"
+// Kredensial dipisah ke secrets.h (lihat secrets.example.h).
+#include "secrets.h"
 
-char ssid[] = "milikkeluarga";
-char pass[] = "M@il0619";
+char ssid[] = WIFI_SSID;
+char pass[] = WIFI_PASS;
 
 // ================= LIBRARY =================
 #include <Arduino.h>
